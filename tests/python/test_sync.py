@@ -29,6 +29,147 @@ class TestSyncLockAndConcurrency:
         assert result is True
         assert called == [("test.sqlite", 42)]
 
+    def test_save_push_token_skips_local_and_invalid_accounts(self, monkeypatch, tmp_path):
+        import sqlite3
+
+        db_path = str(tmp_path / "test_push_accounts.sqlite")
+        conn = sqlite3.connect(db_path)
+        cur = conn.cursor()
+        cur.execute("""
+            CREATE TABLE users (
+                id INTEGER PRIMARY KEY,
+                name TEXT,
+                link TEXT,
+                database TEXT,
+                username TEXT,
+                api_key TEXT
+            )
+        """)
+        cur.execute("""
+            CREATE TABLE app_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT
+            )
+        """)
+        # Account 0: Local Account
+        cur.execute("INSERT INTO users (id, name, link, database, username, api_key) VALUES (0, 'Local Account', 'local://', '', '', '')")
+        # Account 1: Remote account without api_key
+        cur.execute("INSERT INTO users (id, name, link, database, username, api_key) VALUES (1, 'Remote No Key', 'https://odoo.example.com', 'db', 'user', '')")
+        # Account 2: Valid remote account
+        cur.execute("INSERT INTO users (id, name, link, database, username, api_key) VALUES (2, 'Remote Valid', 'https://odoo.example.com', 'db', 'user', 'valid_key')")
+        conn.commit()
+        conn.close()
+
+        registered_clients = []
+
+        class MockClient:
+            def __init__(self, link, db, username, api_key):
+                registered_clients.append((link, db, username, api_key))
+
+            def register_push_device(self, token, bridge_url=None):
+                return {"mode": "native"}
+
+        monkeypatch.setattr(sync_module, "OdooClient", MockClient)
+
+        result = sync_module.save_push_token(db_path, "test_token_123")
+        assert result is True
+        assert len(registered_clients) == 1
+        assert registered_clients[0] == ("https://odoo.example.com", "db", "user", "valid_key")
+
+    def test_save_push_token_background_returns_immediately_without_blocking(self, monkeypatch):
+        import threading
+        import time
+
+        started = threading.Event()
+        release = threading.Event()
+        calls = []
+
+        def slow_save_push_token(settings_db=None, token=""):
+            calls.append((settings_db, token))
+            started.set()
+            release.wait(timeout=2)
+            return True
+
+        monkeypatch.setattr(sync_module, "_push_reg_in_progress", False)
+        monkeypatch.setattr(sync_module, "_current_push_token", None)
+        monkeypatch.setattr(sync_module, "_pending_push_request", None)
+        monkeypatch.setattr(sync_module, "save_push_token", slow_save_push_token)
+        monkeypatch.setattr(sync_module, "set_setting", lambda db, k, v: True)
+
+        t0 = time.monotonic()
+        res1 = sync_module.save_push_token_background("test.sqlite", "tok123")
+        elapsed = time.monotonic() - t0
+
+        assert res1 is True
+        assert elapsed < 0.2
+        assert started.wait(timeout=1.0)
+
+        # Duplicate call while in progress is skipped safely
+        res2 = sync_module.save_push_token_background("test.sqlite", "tok123")
+        assert res2 is True
+        assert len(calls) == 1
+
+        release.set()
+        # Wait briefly for worker thread to reset flag
+        for _ in range(20):
+            if not sync_module._push_reg_in_progress:
+                break
+            time.sleep(0.02)
+        assert sync_module._push_reg_in_progress is False
+
+    def test_save_push_token_background_queues_and_persists_different_token_while_busy(self, monkeypatch):
+        import threading
+        import time
+
+        started = threading.Event()
+        release = threading.Event()
+        calls = []
+        saved_settings = {}
+
+        def slow_save_push_token(settings_db=None, token=""):
+            calls.append((settings_db, token))
+            started.set()
+            release.wait(timeout=2)
+            return True
+
+        def mock_set_setting(db_path, key, value):
+            saved_settings[key] = value
+            return True
+
+        monkeypatch.setattr(sync_module, "_push_reg_in_progress", False)
+        monkeypatch.setattr(sync_module, "_current_push_token", None)
+        monkeypatch.setattr(sync_module, "_pending_push_request", None)
+        monkeypatch.setattr(sync_module, "save_push_token", slow_save_push_token)
+        monkeypatch.setattr(sync_module, "set_setting", mock_set_setting)
+
+        # 1. Fresh start: called with empty token (fallback registration initiated)
+        res1 = sync_module.save_push_token_background("test.sqlite", "")
+        assert res1 is True
+        assert started.wait(timeout=1.0)
+        assert len(calls) == 1
+        assert calls[0] == ("test.sqlite", "")
+
+        # 2. Token arrives while first registration is still in progress
+        res2 = sync_module.save_push_token_background("test.sqlite", "xyz_real_token")
+        assert res2 is True
+        # Immediately persisted to SQLite settings
+        assert saved_settings.get("push_token") == "xyz_real_token"
+        # Not yet executed as second call because thread 1 is still busy
+        assert len(calls) == 1
+
+        # 3. Allow thread 1 to finish first iteration
+        release.set()
+
+        # Wait for worker thread to process pending request and finish
+        for _ in range(30):
+            if not sync_module._push_reg_in_progress and len(calls) == 2:
+                break
+            time.sleep(0.02)
+
+        assert len(calls) == 2
+        assert calls[1] == ("test.sqlite", "xyz_real_token")
+        assert sync_module._push_reg_in_progress is False
+
 
 class TestOdooSyncActiveUsersContext:
     def test_fetch_odoo_records_res_users_includes_inactive_context(self, monkeypatch):
@@ -265,6 +406,107 @@ class TestTimesheetNestedMappingSyncToOdoo:
 
         changes = sync_to_odoo.construct_changes(field_map, field_info, record, existing_data, model_name="account.analytic.line")
         assert changes == {}
+
+    def test_get_local_records_timesheet_includes_subproject_and_subtask(self, tmp_path):
+        import sqlite3
+        import sync_to_odoo
+
+        db_path = str(tmp_path / "test_get_local.db")
+        conn = sqlite3.connect(db_path)
+        cur = conn.cursor()
+        cur.execute("""
+            CREATE TABLE account_analytic_line_app (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                account_id INTEGER,
+                project_id INTEGER,
+                sub_project_id INTEGER,
+                task_id INTEGER,
+                sub_task_id INTEGER,
+                name TEXT,
+                unit_amount FLOAT,
+                last_modified datetime,
+                record_date datetime,
+                user_id INTEGER,
+                status TEXT DEFAULT '',
+                odoo_record_id INTEGER
+            )
+        """)
+        cur.execute("""
+            INSERT INTO account_analytic_line_app
+            (id, account_id, project_id, sub_project_id, task_id, sub_task_id, name, unit_amount, status, odoo_record_id)
+            VALUES (1, 1, 59, 60, 100, 101, 'Nested timesheet entry', 2.5, 'to_create', NULL)
+        """)
+        conn.commit()
+        conn.close()
+
+        records = sync_to_odoo.get_local_records(
+            table_name="account_analytic_line_app",
+            model_name="account.analytic.line",
+            account_id=1,
+            db_path=db_path,
+            config_path="field_config.json"
+        )
+
+        assert len(records) == 1
+        record = records[0]
+        assert record["id"] == 1
+        assert record["project_id"] == 59
+        assert record["sub_project_id"] == 60
+        assert record["task_id"] == 100
+        assert record["sub_task_id"] == 101
+        assert record["name"] == "Nested timesheet entry"
+        assert record["unit_amount"] == 2.5
+        assert record["status"] == "to_create"
+        assert record["odoo_record_id"] is None
+
+    def test_automated_timesheet_retains_nested_hierarchy_on_sync(self, tmp_path):
+        import sqlite3
+        import sync_to_odoo
+
+        db_path = str(tmp_path / "test_automated.db")
+        conn = sqlite3.connect(db_path)
+        cur = conn.cursor()
+        cur.execute("""
+            CREATE TABLE account_analytic_line_app (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                account_id INTEGER,
+                project_id INTEGER,
+                sub_project_id INTEGER,
+                task_id INTEGER,
+                sub_task_id INTEGER,
+                name TEXT,
+                unit_amount FLOAT,
+                last_modified datetime,
+                record_date datetime,
+                user_id INTEGER,
+                status TEXT DEFAULT '',
+                timer_type TEXT DEFAULT 'manual',
+                odoo_record_id INTEGER
+            )
+        """)
+        cur.execute("""
+            INSERT INTO account_analytic_line_app
+            (id, account_id, project_id, sub_project_id, task_id, sub_task_id, name, unit_amount, timer_type, status, odoo_record_id)
+            VALUES (1, 1, 59, 60, 100, 101, 'Automated timer session', 1.25, 'automatic', 'to_create', NULL)
+        """)
+        conn.commit()
+        conn.close()
+
+        records = sync_to_odoo.get_local_records(
+            table_name="account_analytic_line_app",
+            model_name="account.analytic.line",
+            account_id=1,
+            db_path=db_path,
+            config_path="field_config.json"
+        )
+
+        assert len(records) == 1
+        record = records[0]
+        assert record["project_id"] == 59
+        assert record["sub_project_id"] == 60
+        assert record["task_id"] == 100
+        assert record["sub_task_id"] == 101
+        assert record["unit_amount"] == 1.25
 
 
 class TestTimesheetNestedMappingSyncFromOdoo:

@@ -182,7 +182,7 @@ def list_available_models():
     return models
 
 
-def list_installed_models():
+def list_installed_models(available_models=None):
     app_models_dir = root_dir / "voice_to_text"
     user_models_dir = get_voice_models_dir()
 
@@ -194,9 +194,12 @@ def list_installed_models():
 
     models = []
     seen_names = set()
-    available_models = list_available_models()
+    if available_models is None:
+        available_models = list_available_models()
     known_names = {m["id"]: m["name"] for m in available_models if "id" in m}
     known_names["model"] = "Indian English"
+    known_sizes = {m["id"]: m.get("size", "Unknown") for m in available_models if "id" in m}
+    known_sizes["model"] = "40M"
 
     for root_dir_to_scan, source_label in search_paths:
         if not root_dir_to_scan.exists():
@@ -234,14 +237,17 @@ def list_installed_models():
 
                 display_name = f"{model_name} (Default)" if source_label == "App" else model_name
 
-                total_size = 0
-                try:
-                    for f in item.rglob("*"):
-                        if f.is_file():
-                            total_size += f.stat().st_size
-                    model_size = f"{total_size / (1024 * 1024):.1f} MB"
-                except Exception:
-                    model_size = "Unknown"
+                model_size = known_sizes.get(item.name)
+                if not model_size:
+                    try:
+                        total_bytes = sum(
+                            os.path.getsize(os.path.join(root, f))
+                            for root, _, files in os.walk(item)
+                            for f in files
+                        )
+                        model_size = f"{total_bytes / (1024 * 1024):.1f} MB"
+                    except Exception:
+                        model_size = "Unknown"
 
                 try:
                     rel_path = item.relative_to(root_dir) if source_label == "App" else item
@@ -264,6 +270,22 @@ def list_installed_models():
     models.sort(key=lambda x: x["m_name"].lower())
     log.info(f"[VOICE] Found {len(models)} installed models")
     return models
+
+
+def get_voice_models_overview():
+    """
+    Fetch installed models, available models, device RAM, paused downloads, and
+    active download status in a single backend call to minimize bridge round-trips.
+    """
+    available = list_available_models()
+    installed = list_installed_models(available_models=available)
+    return {
+        "installed": installed,
+        "available": available,
+        "device_ram_mb": get_device_total_ram_mb(),
+        "paused": get_paused_voice_models(),
+        "download_status": get_model_download_status(),
+    }
 
 
 def get_installed_voice_models():
